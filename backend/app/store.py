@@ -38,9 +38,11 @@ class Store:
             token = self.active.set((db, module, records))
             try:
                 yield
+                # UPSERT：SEED_ROWS 之外的领域模块（如待转接办理单）也能持久化。
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT INTO modules (name, records) VALUES (?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                    (module, json.dumps(records, ensure_ascii=False)),
                 )
             finally:
                 self.active.reset(token)

@@ -69,6 +69,69 @@ npm run dev
 | 标注工具 | `label_tool` | 标注数据 | 原始文本、标注类别、标注人员 |
 | 阈值配置 | `threshold` | 配置参数 | 参数名称、当前阈值、生效时间 |
 
+## 待转接办理单（可续办转接）
+
+当客服选中的咨询主题**已经确认**、但当下没有同时符合「主题 + 技能」的可用坐席时，
+可以先登记一张**待转接办理单**（模块 key：`pending_transfer`，服务：
+`app/services/pending_transfer.py` 的 `PendingTransferService`）保留办理，
+空态会写明原主题、所需技能、等候来历与同技能组坐席现状，而不是只显示“暂无数据”。
+
+核心规则（由服务层强制，路由层不做业务判断）：
+
+- **双匹配 + 组隔离**：只有档案已确认、在线，且 `技能组` 等于单上所需技能、
+  并承接该主题（坐席主题字段或已确认路由指名；无显式绑定的主题按技能匹配）的坐席可接手；
+  状态暂无时绝不占用其他技能组的名额。
+- **一次受理、最多生效一个调度**：一张单同一时间只有一个生效中的确认请求；
+  坐席离线→在线触发的「自动席位恢复」与主管「人工调度」、发送方重试都会收敛到
+  同一次受理 / 同一个请求，不重复暂留同一席位容量。按 `受理编号`（如 `Q6`）、
+  `咨询编号` 或 `id` 均可查单。
+- **确认接手才占实额**：接单通知（确认请求）必须由被通知的接收坐席实际确认
+  （其他坐席确认返回 `AGENT_MISMATCH`）；确认后办理单置「已接手」，并把来源咨询
+  登记的 `负责人` 归属给该坐席。工作量仍只按咨询登记里**已归属且在办**
+  （非已撤回）的记录结算。
+- **暂留名额与容量**：`剩余名额 = 服务上限 - 已归属在办咨询数 - 未完成转接的暂留数`。
+  待确认请求会暂留 1 个名额；请求超时（默认 300 秒，可用 `ttl_seconds` 调整，
+  也可注入时钟 / 传 `now` 做时间可控验收）或被判定超时后释放，办理单回到「待转接」，
+  可「过期后重新领取」并实际转接。容量视图同时返回上次确认请求的办理状态与
+  实际已占用余量、暂留明细（含 Q6 这类咨询编号与请求 id）。
+- **来历与改判留痕**：办理单快照不可变保存 `原主题` 与 `等候来历`；后续改判只向
+  `改判记录` 追加（原主题变为 `当前主题`），历史确认请求 / 原份派单一律保留；
+  「已转接记录」查询始终能返回原主题与等候来历。
+- **故障可续查**：回包中断 / 接单失败只记录投递状态，服务端受理与暂留不丢；
+  重试返回同一次受理，并可通过位置查询看到当前办理位置。
+
+专用接口（前缀 `/api`，业务冲突统一 HTTP 200 + `{ ok:false, code, message }`）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/pending-transfers` | 登记待转接单（body 可用 `咨询编号/原主题/所需技能/创建人/等候来历`，支持 `idempotency_key`） |
+| `GET /api/pending-transfers` | 列表（`status/topic/skill/ref/agent/keyword/page/size`） |
+| `GET /api/pending-transfers/transferred` | 已转接记录（含原主题、等候来历、改判次数） |
+| `GET /api/pending-transfers/{ref}` | 办理单详情（含全部确认请求、改判记录、事件轨迹） |
+| `GET /api/pending-transfers/{ref}/location` | 实际办理位置 |
+| `GET /api/pending-transfers/{ref}/capacity` | 重开单子时的上次请求状态 + 坐席容量 / 已占用余量 |
+| `POST /api/pending-transfers/{ref}/dispatch` | 发出转接通知（可指定 `agent_ref`） |
+| `POST /api/pending-transfers/{ref}/auto-dispatch` | 自动匹配符合主题+技能且有名额的在线坐席 |
+| `POST /api/pending-transfers/{ref}/manual-dispatch` | 主管人工调度（已有生效请求时合并去重） |
+| `POST /api/pending-transfers/{ref}/retry` | 重试，只返回同一次受理 |
+| `POST /api/pending-transfers/{ref}/confirm` | 接收坐席实际确认接手（`agent_ref/confirm_by`） |
+| `POST /api/pending-transfers/{ref}/reclaim` | 过期释放后重新领取并转接 |
+| `POST /api/pending-transfers/{ref}/expire` | 超时扫描；body 带 `request_id` 时判定单条请求超时 |
+| `POST /api/pending-transfers/{ref}/readjudicate` | 改判留痕（`new_topic/reviewer/reason`） |
+| `POST /api/pending-transfers/{ref}/cancel` | 取消并释放暂留 |
+| `POST /api/pending-transfers/{ref}/delivery-fault` | 记录回包中断 / 接单失败（验收辅助） |
+| `GET /api/agent-capacity?skill=` | 坐席容量看板（在办、暂留、剩余与暂留明细） |
+| `GET /api/agents/{agent_ref}/capacity` | 单个坐席容量 |
+| `POST /api/agents/{agent_ref}/status` | 切换在线状态，变为在线时自动触发匹配通知 |
+| `POST /api/agents/{agent_ref}/online` | 坐席离线→在线钩子，发出匹配单的接单通知 |
+
+该模块同时注册在通用资源路由下：`/api/pending_transfer`（列表 / 登记 /
+`/{id}/actions`，动作包括 `保留办理`、`发出接单通知`、`自动席位恢复`、
+`主管人工调度`、`重试转接`、`确认接手`、`过期释放`、`重新领取`、`取消办理`）。
+前端入口为左侧导航「待转接办理」（`/pending-transfer`，
+`frontend/src/views/PendingTransferView.vue`）。Q6/Q7 全场景回归见
+`backend/tests/test_pending_transfer.py`（13 个用例，含 TestClient 端到端流程）。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
